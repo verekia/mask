@@ -50,6 +50,40 @@ Next.js Pages Router, but it's really a vanilla-TS app: `pages/index.tsx` dynami
 Data flow: files → source canvas + resized/shifted modified → worker (`images`) → mask from the
 editor → worker (`blend`) → result + coverage canvases.
 
+## Headless jobs (`tools/`)
+
+For edits too intricate to paint by hand (something moved in front of detailed surroundings), the
+mask is traced as polygons and composited with the same pipeline from the command line. Needs
+`ffmpeg` on the PATH. A job is a folder under `jobs/` (gitignored — it holds the user's images)
+with a `job.json`: `source`, `modified`, optional `mask` (a saved mask PNG to start from), `shapes`
+and `holes` (named polygons in source pixels), `options` (`BlendOptions` overrides) and `views`
+(named `[x, y, w, h]` areas to render). See the `JobFile` type in `tools/job.ts`.
+
+```bash
+bun tools/job.ts grid jobs/x --view 400,700,600,600 --zoom 1.5 --name arm   # source / modified / diff under a pixel grid
+bun tools/job.ts blend jobs/x                                               # result.png, mask.png, settings.mask.json, views/
+bun tools/job.ts compare jobs/x --view 400,700,600,600 --name arm           # source | result | modified
+bun tools/job.ts gif jobs/x --view 0,230,2540,1880                          # source ↔ result flip
+bun tools/job.ts save jobs/x whole-leg                                      # snapshot result, mask, settings, job.json → saved/
+```
+
+How to work a job:
+
+1. `grid` the areas involved and read coordinates off the grid. The **diff** view is the guide:
+   black is where the two images agree, so a seam there is invisible; white is where they differ.
+2. Trace what must be replaced: the thing where it was (on the source) and where it is now (on the
+   modified image), as separate shapes — they are unioned. Stay within ~10 px of the outlines.
+3. Whatever the moved thing used to cover is the model's invention and rarely lines up with the
+   source around it (tears, slivers). Don't fight that with a tighter mask: take the whole
+   neighbouring part from the modified image, and run its edge through the diff's black areas —
+   flat surfaces, blurred foreground, the far side of an outline both images share.
+4. `blend` with a small feather (4), detail seam 2 and `snap` ≈ 20, then read the `views/*-seam.png`
+   renders (painted edge yellow, seam after the snap magenta) and zoom (`--view … --zoom 4`) on
+   every place the seam crosses a line. Adjust the polygons and repeat.
+5. `mask.png` and `settings.mask.json` load straight into the app to carry on by hand.
+
+`tools/lib.ts` has the pieces (ffmpeg image I/O, polygon fill, outlines, grid views, GIF).
+
 ## Conventions & gotchas
 
 - **Warden** (`@verekia/warden`, run by `bun run all`) enforces shared config/versions across the

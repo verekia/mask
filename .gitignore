@@ -6,3 +6,6 @@ next-env.d.ts
 .DS_Store
 *.log
 *.tsbuildinfo
+
+# Mask jobs (tools/job.ts): working images and renders
+jobs/

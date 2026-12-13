@@ -72,6 +72,21 @@ luminance gradients coarse-to-fine, ignoring the painted areas.
 `Save config` writes a `<source>.mask.json` snapshot of every dial. `Load config` — or dropping a
 `.json` with the images — restores them.
 
+## Headless jobs
+
+For intricate edits the mask can be traced as polygons and composited from the command line with
+the same pipeline (needs `ffmpeg`). A job is a folder with a `job.json` naming the two images, the
+polygons and the blend options:
+
+```bash
+bun tools/job.ts grid jobs/x --view 400,700,600,600   # source / modified / difference under a pixel grid
+bun tools/job.ts blend jobs/x                         # result.png, mask.png, settings.mask.json + seam views
+bun tools/job.ts compare jobs/x --view 400,700,600,600
+bun tools/job.ts gif jobs/x
+```
+
+`mask.png` and `settings.mask.json` load back into the app. See `tools/job.ts` for the job format.
+
 ## License
 
 [MIT](LICENSE)
