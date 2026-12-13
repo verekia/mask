@@ -27,6 +27,10 @@
 //
 // All float work happens on a padded bounding box around the mask; the rest of the
 // output is a byte-exact copy of the source.
+//
+// The modified image may be a patch: where its alpha is below 255 it has nothing to offer. Paint
+// is kept clear of those pixels (so is everything it could reach), and neither the color fit nor
+// the tone match reads them.
 
 export interface BlendOptions {
   /** Pixels to dilate (+) or erode (−) the painted shapes. Inside the grown shapes the result is fully modified. */
@@ -78,8 +82,26 @@ export interface Images {
   height: number
   /** Source RGBA. */
   source: Uint8ClampedArray
-  /** Modified RGBA, already resampled/aligned to the source's size. */
+  /**
+   * Modified RGBA, already resampled/aligned to the source's size. Alpha below 255 means "no pixel
+   * here" — the surroundings of a patch that covers only part of the picture.
+   */
   modified: Uint8ClampedArray
+}
+
+/** True when the modified image leaves part of the picture uncovered (see `Images.modified`). */
+export function hasMissingPixels(modified: Uint8ClampedArray): boolean {
+  for (let p = 3; p < modified.length; p += 4) if (modified[p] < 255) return true
+  return false
+}
+
+/** 1 where the modified image has no pixel to offer, or null when it covers the whole picture. */
+function missingPixels(images: Images): Uint8Array | null {
+  const { modified } = images
+  if (!hasMissingPixels(modified)) return null
+  const out = new Uint8Array(images.width * images.height)
+  for (let i = 0; i < out.length; i++) if (modified[i * 4 + 3] < 255) out[i] = 1
+  return out
 }
 
 export interface BlendInput extends Images {
@@ -656,6 +678,10 @@ function seamMismatch(images: Images, region: Rect, inside: Uint8Array): Float32
   for (let y = 0; y < rh; y++) {
     for (let x = 0; x < rw; x++) {
       const p = ((ry + y) * W + rx + x) * 4
+      if (modified[p + 3] < 255) {
+        m[y * rw + x] = -1 // nothing to compare: out of the noise floor, and no seam may run here
+        continue
+      }
       const dr = source[p] - modified[p]
       const dg = source[p + 1] - modified[p + 1]
       const db = source[p + 2] - modified[p + 2]
@@ -665,10 +691,10 @@ function seamMismatch(images: Images, region: Rect, inside: Uint8Array): Float32
   // Noise floor: twice the median difference over a sample of the pixels outside the paint.
   const sample: number[] = []
   const stride = Math.max(1, Math.floor((rw * rh) / 20000))
-  for (let k = 0; k < rw * rh; k += stride) if (!inside[k]) sample.push(m[k])
+  for (let k = 0; k < rw * rh; k += stride) if (!inside[k] && m[k] >= 0) sample.push(m[k])
   sample.sort((a, b) => a - b)
   const floor = sample.length > 0 ? 2 * sample[sample.length >> 1] + 0.01 : 0.01
-  for (let k = 0; k < rw * rh; k++) m[k] = Math.max(0, m[k] - floor)
+  for (let k = 0; k < rw * rh; k++) m[k] = m[k] < 0 ? 1 : Math.max(0, m[k] - floor)
   return m
 }
 
@@ -875,7 +901,7 @@ function shapeRegion(mask: Uint8Array, images: Images, region: Rect, opts: Shape
 // --- Main entry ---
 //
 // Three cacheable stages: shapeMask (mask + grow/feather/localRadius, + the images when
-// snapping) → fitColorAffine
+// snapping or when the modified image is a patch) → fitColorAffine
 // (+ modified image, tolerance) → composite (everything else). `blend` runs all three.
 
 const smoothstep = (lo: number, hi: number, v: number) => {
@@ -901,7 +927,7 @@ function timer(): { timings: Record<string, number>; lap: Lap } {
 export interface MaskShape {
   regions: Rect[]
   shapes: Shape[]
-  /** 1 inside the hard limit — the pixels the color fit must ignore. */
+  /** 1 inside the hard limit and where the modified image has no pixel — what the color fit must ignore. */
   excluded: Uint8Array
   timings: Record<string, number>
 }
@@ -915,9 +941,19 @@ export function shapeMask(mask: Uint8Array, images: Images, opts: ShapeOptions):
   // Room around the limit for the snap band, the blurs and the membrane's boundary.
   const reach = Math.max(0, opts.grow + feather) + Math.max(0, opts.snap)
   const pad = Math.ceil(reach + Math.max(3 * opts.localRadius, 2 * feather, 16) + 4)
-  const regions = clusterRegions(mask, W, H, pad)
-  const shapes = regions.map(r => shapeRegion(mask, images, r, opts))
-  const excluded = new Uint8Array(W * H)
+  // A patch: paint stops short of where the modified image ends, by all it could reach (snap, grow
+  // and feather), so the limit never takes in a pixel that isn't there.
+  const missing = missingPixels(images)
+  let painted = mask
+  if (missing) {
+    const clear = (reach + 1) ** 2
+    const d = squaredDistance(missing, W, H)
+    painted = mask.slice()
+    for (let i = 0; i < W * H; i++) if (d[i] <= clear) painted[i] = 0
+  }
+  const regions = clusterRegions(painted, W, H, pad)
+  const shapes = regions.map(r => shapeRegion(painted, images, r, opts))
+  const excluded = missing ?? new Uint8Array(W * H)
   for (const { region: r, e } of shapes) {
     for (let y = 0; y < r.h; y++) {
       for (let x = 0; x < r.w; x++) if (e[y * r.w + x] > 0) excluded[(r.y + y) * W + r.x + x] = 1
@@ -967,6 +1003,9 @@ function blendRegion(
 
   const S = planes()
   const M = planes()
+  // Pixels the modified image doesn't have (a patch's surroundings): they read as the source, so
+  // nothing differs there, and the tone and detail matches leave them out.
+  const gap = new Uint8Array(rn)
   for (let y = 0; y < rh; y++) {
     for (let x = 0; x < rw; x++) {
       const k = y * rw + x
@@ -974,6 +1013,13 @@ function blendRegion(
       S[0][k] = source[p] / 255
       S[1][k] = source[p + 1] / 255
       S[2][k] = source[p + 2] / 255
+      if (modified[p + 3] < 255) {
+        gap[k] = 1
+        M[0][k] = S[0][k]
+        M[1][k] = S[1][k]
+        M[2][k] = S[2][k]
+        continue
+      }
       const mr = modified[p] / 255
       const mg = modified[p + 1] / 255
       const mb = modified[p + 2] / 255
@@ -990,7 +1036,7 @@ function blendRegion(
     const wgt = new Float32Array(rn)
     const D = planes()
     for (let k = 0; k < rn; k++) {
-      if (e[k] > 0) continue
+      if (e[k] > 0 || gap[k]) continue
       const dr = S[0][k] - M[0][k]
       const dg = S[1][k] - M[1][k]
       const db = S[2][k] - M[2][k]
@@ -1038,7 +1084,7 @@ function blendRegion(
     for (let y = 0; y < rh; y++) {
       for (let x = 0; x < rw; x++) {
         const k = y * rw + x
-        if (e[k] > 0 || e[k] < -ring) continue
+        if (e[k] > 0 || e[k] < -ring || gap[k]) continue
         for (let c = 0; c < 3; c++) {
           const hs = hp(S[c], k, x, y)
           const hm = hp(M[c], k, x, y)

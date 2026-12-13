@@ -6,6 +6,7 @@
 //   bun tools/job.ts compare <job> --view x,y,w,h [--zoom 1] [--name area]
 //   bun tools/job.ts gif <job> [--view x,y,w,h] [--width 1100]
 //   bun tools/job.ts save <job> <name>      keep the current result, mask, settings and job.json
+//   bun tools/job.ts place <job> [--near 80] [--fresh]   position a patch (see JobFile.placement)
 //
 // <job> is a folder holding job.json (see JobFile below). Everything is written inside it:
 // `blend` leaves result.png, plus mask.png and settings.mask.json to carry on in the app.
@@ -14,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { isAbsolute, join, resolve } from 'node:path'
 import { blend, DEFAULT_BLEND_OPTIONS, shapeMask, type BlendOptions } from '../src/blend'
 import { buildConfigJson, type MaskSettings } from '../src/config'
+import { findPlacement, refinePlacement, warpPatch, type Placement } from './place'
 import {
   clampView,
   countChanged,
@@ -38,6 +40,13 @@ interface JobFile {
   /** Paths, absolute or relative to the job folder. The modified image is resampled to the source's size. */
   source: string
   modified: string
+  /**
+   * For a patch — a modified image that only covers part of the source, at its own scale: where it
+   * sits (patch pixel (u, v) at source pixel (x + u·scaleX, y + v·scaleY)). `place` works it out and
+   * stores it in placement.json, which is read when this is absent. Around the patch the modified
+   * image is empty, and paint is kept clear of that.
+   */
+  placement?: Placement
   /** Optional painted mask to start from (the app's "Save mask" PNG). */
   mask?: string
   /** Polygons to paint, in source pixels, keyed by any name. */
@@ -63,6 +72,8 @@ const SEAM = [255, 0, 255]
 const EXACT = [0, 230, 90]
 const PROTECT = [255, 60, 40]
 
+const round = (v: number, digits: number) => +v.toFixed(digits)
+
 function parseArgs(argv: string[]): { positional: string[]; flags: Record<string, string> } {
   const positional: string[] = []
   const flags: Record<string, string> = {}
@@ -80,14 +91,46 @@ function loadJob(dir: string) {
   const at = (p: string) => (isAbsolute(p) ? p : resolve(dir, p))
   const { width, height } = imageSize(at(job.source))
   const source = loadImage(at(job.source), width, height)
-  const modified = loadImage(at(job.modified), width, height)
+  const placementFile = join(dir, 'placement.json')
+  const placement: Placement | null =
+    job.placement ?? (existsSync(placementFile) ? JSON.parse(readFileSync(placementFile, 'utf8')).placement : null)
+  const patchSize = imageSize(at(job.modified))
+  const patch = loadImage(at(job.modified), patchSize.width, patchSize.height)
+  const modified = placement
+    ? warpPatch(patch, patchSize.width, patchSize.height, placement, width, height)
+    : loadImage(at(job.modified), width, height)
   const mask = job.mask ? loadMask(at(job.mask), width, height) : new Uint8Array(width * height)
   fillPolygons(Object.values(job.shapes ?? {}), width, height, mask, 255)
   fillPolygons(Object.values(job.holes ?? {}), width, height, mask, 0)
   const opts: BlendOptions = { ...DEFAULT_BLEND_OPTIONS, ...job.options }
   const exact = Object.values(job.exact ?? {})
   const protect = Object.values(job.protect ?? {})
-  return { job, width, height, source, modified, mask, opts, exact, protect }
+  return { job, width, height, source, modified, mask, opts, exact, protect, placement, patch, patchSize }
+}
+
+/** A patch for the eye: the source, dimmed, wherever the modified image has nothing. */
+function overDimmedSource(modified: Rgba, source: Rgba): Rgba {
+  const out = modified.slice()
+  for (let p = 0; p < out.length; p += 4) {
+    if (out[p + 3] === 255) continue
+    out[p] = source[p] * 0.3
+    out[p + 1] = source[p + 1] * 0.3
+    out[p + 2] = source[p + 2] * 0.3
+    out[p + 3] = 255
+  }
+  return out
+}
+
+/** Source − modified for the eye; a flat dark blue where the modified image has nothing. */
+function differenceOf(source: Rgba, modified: Rgba): Rgba {
+  const out = differenceImage(source, modified)
+  for (let p = 0; p < out.length; p += 4) {
+    if (modified[p + 3] === 255) continue
+    out[p] = 0
+    out[p + 1] = 20
+    out[p + 2] = 60
+  }
+  return out
 }
 
 function viewFlag(flags: Record<string, string>, width: number, height: number): View | null {
@@ -136,7 +179,8 @@ function snappedShape(
 function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2))
   const [command, jobDir] = positional
-  if (!command || !jobDir) throw new Error('Usage: bun tools/job.ts <grid|blend|compare|gif|save> <job folder> [flags]')
+  if (!command || !jobDir)
+    throw new Error('Usage: bun tools/job.ts <grid|blend|compare|gif|save|place> <job folder> [flags]')
   const dir = resolve(jobDir)
   if (command === 'save') {
     // A named copy that later blends won't overwrite.
@@ -149,7 +193,9 @@ function main() {
     console.log(`saved ${files.join(', ')} → ${folder}`)
     return
   }
-  const { job, width, height, source, modified, mask, opts, exact, protect } = loadJob(dir)
+  const loaded = loadJob(dir)
+  const { job, width, height, source, modified, mask, opts, exact, protect } = loaded
+  const shown = loaded.placement ? overDimmedSource(modified, source) : modified
   const pinned = exact.length + protect.length > 0
   const images = { width, height, source, modified }
   const whole: View = [0, 0, width, height]
@@ -158,6 +204,48 @@ function main() {
   const out = (sub: string) => {
     mkdirSync(join(dir, sub), { recursive: true })
     return join(dir, sub)
+  }
+
+  if (command === 'place') {
+    // Position a patch: from the stored placement, or from scratch, tightened on the picture
+    // around the painted shapes (which are left out, being what is meant to differ).
+    const { patch, patchSize: size } = loaded
+    const t = performance.now()
+    let start = flags.fresh === undefined ? loaded.placement : null
+    if (!start) {
+      const found = findPlacement(source, width, height, patch, size.width, size.height)
+      console.log(`found at scale ${found.placement.scaleX.toFixed(4)}, correlation ${found.score.toFixed(3)}`)
+      start = found.placement
+    }
+    const painted = countPainted(mask) > 0
+    const refined = refinePlacement(source, width, height, patch, size.width, size.height, start, {
+      ignore: painted ? mask : undefined,
+      near: painted && flags.near ? +flags.near : undefined,
+    })
+    const p = refined.placement
+    const placement: Placement = {
+      x: round(p.x, 3),
+      y: round(p.y, 3),
+      scaleX: round(p.scaleX, 6),
+      scaleY: round(p.scaleY, 6),
+    }
+    const good = refined.blocks.filter(b => b.weight > 0.2)
+    const off = good.map(b => Math.hypot(b.dx, b.dy)).toSorted((a, b) => a - b)
+    const stats = {
+      blocks: refined.blocks.length,
+      matched: good.length,
+      meanOffset: round(refined.residual, 3),
+      p90Offset: round(off[Math.floor(off.length * 0.9)] ?? 0, 3),
+    }
+    writeFileSync(join(dir, 'placement.json'), `${JSON.stringify({ placement, stats }, null, 2)}\n`)
+    console.log(
+      `placed at ${placement.x}, ${placement.y} · ${(size.width * p.scaleX).toFixed(2)} × ${(size.height * p.scaleY).toFixed(2)} px ` +
+        `(scale ${placement.scaleX} × ${placement.scaleY}) · ${Math.round(performance.now() - t)} ms`,
+    )
+    console.log(
+      `${stats.matched} of ${stats.blocks} blocks agree · left over ${stats.meanOffset} px on average, ${stats.p90Offset} px at the 90th percentile → placement.json`,
+    )
+    return
   }
 
   if (command === 'grid') {
@@ -173,9 +261,9 @@ function main() {
       return copy
     }
     saveGridView(withShapes(source), width, v, zoomFor(v), join(folder, `${name}-source.png`), 'source')
-    saveGridView(withShapes(modified), width, v, zoomFor(v), join(folder, `${name}-modified.png`), 'modified')
+    saveGridView(withShapes(shown), width, v, zoomFor(v), join(folder, `${name}-modified.png`), 'modified')
     saveGridView(
-      withShapes(differenceImage(source, modified)),
+      withShapes(differenceOf(source, modified)),
       width,
       v,
       zoomFor(v),
@@ -201,6 +289,8 @@ function main() {
     const ms = Math.round(performance.now() - t)
     saveMask(final, width, height, join(dir, 'mask.png'))
     saveImage(result.output, width, height, join(dir, 'result.png'))
+    // A patch, as the app takes it: at the source's size, transparent where it has nothing.
+    if (loaded.placement) saveImage(modified, width, height, join(dir, 'modified-placed.png'))
     writeFileSync(join(dir, 'settings.mask.json'), buildConfigJson(appSettings(finalOpts)))
     console.log(
       `blend ${ms} ms · painted ${countPainted(mask)} px · changed ${countChanged(source, result.output)} px · ` +
@@ -237,7 +327,7 @@ function main() {
       [
         { data: source, caption: 'Source' },
         { data: result, caption: 'Result' },
-        { data: modified, caption: 'Modified' },
+        { data: shown, caption: 'Modified' },
       ],
       width,
       v,

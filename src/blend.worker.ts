@@ -1,12 +1,23 @@
 // Runs the blend off the main thread and caches its expensive stages between requests:
-// the mask shape only depends on the mask + grow/feather/localRadius (and, with a seam snap, on
-// the images), and the global color fit additionally on the modified image + tolerance.
+// the mask shape only depends on the mask + grow/feather/localRadius (and, with a seam snap or a
+// patch for modified image, on the images), and the global color fit additionally on the modified
+// image + tolerance.
 // Everything else reruns per request.
 
-import { composite, fitColorAffine, shapeMask, type BlendOptions, type Images, type MaskShape } from './blend'
+import {
+  composite,
+  fitColorAffine,
+  hasMissingPixels,
+  shapeMask,
+  type BlendOptions,
+  type Images,
+  type MaskShape,
+} from './blend'
 import type { WorkerRequest, WorkerResponse } from './worker-protocol'
 
-let images: (Images & { modifiedVersion: number }) | null = null
+type Loaded = Images & { modifiedVersion: number; patch: boolean }
+
+let images: Loaded | null = null
 let lastMask: Uint8Array | null = null
 let shapeCache: { key: string; shape: MaskShape } | null = null
 let fitCache: { key: string; fitted: Float64Array } | null = null
@@ -17,7 +28,7 @@ addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data
   if (msg.type === 'images') {
     const sizeChanged = !images || images.width !== msg.width || images.height !== msg.height
-    images = msg
+    images = { ...msg, patch: hasMissingPixels(msg.modified) }
     fitCache = null
     if (sizeChanged) shapeCache = null
     return
@@ -35,7 +46,7 @@ addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
 })
 
 function runBlend(
-  imgs: Images & { modifiedVersion: number },
+  imgs: Loaded,
   mask: Uint8Array,
   maskVersion: number,
   opts: BlendOptions,
@@ -44,8 +55,9 @@ function runBlend(
   const t0 = performance.now()
   const timings: Record<string, number> = {}
 
-  // The seam snap reads both images, so a snapped shape is only good for the pair it was cut on.
-  const snapKey = opts.snap >= 1 ? `${opts.snap}@${imgs.modifiedVersion}` : 'off'
+  // The seam snap reads both images, so a snapped shape is only good for the pair it was cut on;
+  // so is any shape when the modified image is a patch, whose extent bounds the paint.
+  const snapKey = opts.snap >= 1 || imgs.patch ? `${opts.snap}@${imgs.modifiedVersion}` : 'off'
   const shapeKey = `${maskVersion}|${imgs.width}x${imgs.height}|${opts.grow}|${opts.feather}|${opts.localRadius}|${snapKey}`
   if (shapeCache?.key !== shapeKey) {
     const shape = shapeMask(mask, imgs, opts)

@@ -66,6 +66,7 @@ bun tools/job.ts blend jobs/x                                               # re
 bun tools/job.ts compare jobs/x --view 400,700,600,600 --name arm           # source | result | modified
 bun tools/job.ts gif jobs/x --view 0,230,2540,1880                          # source ↔ result flip
 bun tools/job.ts save jobs/x whole-leg                                      # snapshot result, mask, settings, job.json → saved/
+bun tools/job.ts place jobs/x --near 60                                     # position a patch → placement.json
 ```
 
 How to work a job:
@@ -92,6 +93,28 @@ How to work a job:
 
 `tools/lib.ts` has the pieces (ffmpeg image I/O, polygon fill, outlines, grid views, GIF).
 
+### Patches
+
+A patch is a modified image that only covers part of the source at its own scale — typically a
+crop regenerated on its own, larger than it sits in the picture. Point `modified` at it and run
+`place`: it finds the patch from scratch (scale and position, correlation on reduced copies), then
+matches small blocks against the source and fits each axis' scale and offset to them, to a
+fraction of a pixel (`tools/place.ts`). The answer goes to `placement.json` (a `placement` key in
+`job.json` overrides it); every other command then loads the patch through it. Around the patch the
+modified image is transparent, shown as the dimmed source in the views.
+
+- Run `place` again once the shapes are traced, with `--near 60`: the painted area is left out of
+  the matching (it is what differs) and blocks count less the further they are from it, so the fit
+  is tightest where the seam will run. `--fresh` (last on the line) searches from scratch again.
+- It prints what is left over after the fit. A regenerated crop drifts unevenly: 0.3 px on average
+  is typical, and a limb can sit 1–2 px off while everything around it agrees. Don't cut across
+  such a limb: stop the paint at the next thing that hides the jog (a cuff, a belt), with a
+  `protect` polygon on the limb and an `exact` one over the cuff.
+- `blend` also writes `modified-placed.png`: the patch at the source's size, transparent around.
+  The app takes it as the modified image, with `mask.png` and `settings.mask.json`.
+- A patch is usually sharper than the source can show (it is shrunk to the source's size), so use
+  a small feather (3) and snap (8) at this scale.
+
 ## Conventions & gotchas
 
 - **Warden** (`@verekia/warden`, run by `bun run all`) enforces shared config/versions across the
@@ -114,6 +137,11 @@ How to work a job:
   A cut arc costs a length term plus the source/modified mismatch at its two pixels, so the seam
   settles where the images agree. It reads both images, so the worker's shape cache key includes
   the image version whenever `snap ≥ 1`.
+- **Patches (transparent modified image)**: a modified pixel with alpha below 255 means "nothing
+  here". `shapeMask` clears the paint within reach (`snap + grow + feather + 1` px) of such pixels,
+  so the limit never takes one in; they are excluded from the color fit, the tone field and the
+  detail match, and count as maximal mismatch for the seam snap. The worker keys its shape cache on
+  the modified image whenever it has any. Nothing changes for an opaque image.
 - **Config versions**: `.mask.json` version 1 had the feather inside the grown mask; `config.ts`
   converts it on load (`grow -= feather`).
 - **Thin strokes**: keep blend weights evaluated per pixel at full resolution. A downsampled

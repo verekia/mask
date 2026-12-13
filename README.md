@@ -88,6 +88,13 @@ bun tools/job.ts gif jobs/x
 `mask.png` and `settings.mask.json` load back into the app. An outline that must stay crisp can be
 pinned with `exact` / `protect` polygons either side of it. See `tools/job.ts` for the job format.
 
+The modified image can also be a **patch**: a crop that was regenerated on its own, at any scale.
+`bun tools/job.ts place jobs/x` finds where it sits in the source and aligns it to a fraction of a
+pixel; the blend then treats everything around the patch as "nothing here" and never paints into
+it. `modified-placed.png`, written next to the result, is the patch at the source's size with
+transparency around it, which the app accepts as the modified image: transparent pixels are never
+brought over.
+
 ## License
 
 [MIT](LICENSE)
