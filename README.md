@@ -4,8 +4,8 @@
 for: an edit of a face also nudges colors, shapes and edges everywhere else. Drop the **source**
 image and the **modified** one, paint the areas that are allowed to change, and Mask brings _only_
 those areas over — color-matched to the source and blended in with an invisible seam. Every pixel
-outside the painted area (plus an adjustable **Grow** margin) stays the exact source pixel, at the
-source's resolution.
+outside the painted area (plus the adjustable **Grow** and **Feather** margins) stays the exact
+source pixel, at the source's resolution.
 
 ```bash
 bun install
@@ -16,8 +16,9 @@ bun dev
 
 1. **Drop the images** onto their slots (or anywhere — files named `source…`, `modified…` / `edit…`
    and `mask…` are routed automatically). The modified image is resized to the source if needed.
-2. **Paint** over the source where changes are allowed — or drop a mask image (its alpha, or
-   anything that differs from its background color, marks the editable areas).
+2. **Paint** exactly what should be replaced — or drop a mask image (its alpha, or anything that
+   differs from its background color, marks the editable areas). When something moved, paint
+   both where it was (over the **Source** view) and where it went (over the **Modified** view).
 3. **Compare** — the Result / Source toggle (or `C`) flips the two on top of each other.
 4. **Download** the result as a PNG at the source's resolution. `Save mask` exports the mask.
 
@@ -29,9 +30,19 @@ right-drag pans, ⌘/Ctrl+scroll or pinch zooms, scroll pans, `F` fits, `1` show
 
 All of it runs in a Web Worker, on padded boxes around each cluster of strokes.
 
-1. **Mask shaping** — exact Euclidean distance to the painted edge, shifted by **Grow**. The grown
-   mask is a hard limit: every transition lives inside it. The **Feather** narrows automatically
-   on thin strokes, so a 6 px stroke over a mouth still reaches full strength along its spine.
+1. **Mask shaping** — exact Euclidean distance to the painted edge, shifted by **Grow**. Inside
+   the grown mask the result is fully the modified image; the **Feather** sits outside it, so
+   there is no need to paint a margin around what you replace, and Grow + Feather past the paint
+   is a hard limit. The feather narrows automatically on thin strokes, so a 6 px stroke over a
+   mouth still reaches full strength along its spine.
+
+   **Seam snap** _(optional)_ first lets the painted edge move by up to that many pixels, either
+   way, to where the seam shows least: a minimum cut through the band around the edge, where a
+   pixel of seam costs what the two images differ by there. Painted roughly over something that
+   changed, the edge ends up hugging its outline from the outside; where the model also redrew
+   the surroundings, it takes the path through them that breaks the fewest lines. The **Blend**
+   overlay shows where it went.
+
 2. **Global color match** — a robust (IRLS, Cauchy-weighted) 3×4 affine color transform fitted from
    modified → source on everything outside the mask, so the patch adopts the source's overall
    color profile: white balance, saturation, levels.
@@ -50,8 +61,8 @@ All of it runs in a Web Worker, on padded boxes around each cluster of strokes.
    distinct shape over a background of a different color — leave it off to replace a whole area.
    The **Blend** overlay shows what passes.
 6. **Multi-band blend** — the difference is split into frequency bands (Burt–Adelson). Broad tone
-   cross-fades over the whole feather while fine detail switches over the narrow **Detail seam**,
-   so edges that don't quite line up never show as ghosted doubles.
+   cross-fades over the whole feather while fine detail stops within the narrow **Detail seam** of
+   the grown edge, so edges that don't quite line up never show as ghosted doubles.
 
 **Align** shifts the modified image by a sub-pixel offset; **Auto** estimates it by matching
 luminance gradients coarse-to-fine, ignoring the painted areas.

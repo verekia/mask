@@ -1,6 +1,7 @@
 // Runs the blend off the main thread and caches its expensive stages between requests:
-// the mask shape only depends on the mask + grow/feather/localRadius, and the global color
-// fit additionally on the modified image + tolerance. Everything else reruns per request.
+// the mask shape only depends on the mask + grow/feather/localRadius (and, with a seam snap, on
+// the images), and the global color fit additionally on the modified image + tolerance.
+// Everything else reruns per request.
 
 import { composite, fitColorAffine, shapeMask, type BlendOptions, type Images, type MaskShape } from './blend'
 import type { WorkerRequest, WorkerResponse } from './worker-protocol'
@@ -43,9 +44,11 @@ function runBlend(
   const t0 = performance.now()
   const timings: Record<string, number> = {}
 
-  const shapeKey = `${maskVersion}|${imgs.width}x${imgs.height}|${opts.grow}|${opts.feather}|${opts.localRadius}`
+  // The seam snap reads both images, so a snapped shape is only good for the pair it was cut on.
+  const snapKey = opts.snap >= 1 ? `${opts.snap}@${imgs.modifiedVersion}` : 'off'
+  const shapeKey = `${maskVersion}|${imgs.width}x${imgs.height}|${opts.grow}|${opts.feather}|${opts.localRadius}|${snapKey}`
   if (shapeCache?.key !== shapeKey) {
-    const shape = shapeMask(mask, imgs.width, imgs.height, opts)
+    const shape = shapeMask(mask, imgs, opts)
     shapeCache = { key: shapeKey, shape }
     fitCache = null
     Object.assign(timings, shape.timings)

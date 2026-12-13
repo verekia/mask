@@ -427,6 +427,7 @@ export function init() {
     },
     blendSlider('grow', ' px', v => (opts.grow = v)),
     blendSlider('feather', ' px', v => (opts.feather = v)),
+    blendSlider('snap', ' px', v => (opts.snap = v)),
     blendSlider('detail-seam', ' px', v => (opts.detailSeam = v)),
     {
       id: 'gate-threshold',

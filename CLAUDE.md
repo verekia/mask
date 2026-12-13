@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Mask is a single-page, client-only tool that **stabilizes image-gen edits**. The user drops a source
 image and a modified version (an edit that also drifted slightly everywhere), paints the areas that
 are allowed to change, and Mask composites only those areas into the source — color-matched and
-seamlessly blended. Outside the grown mask the output is byte-exact source pixels; the output always
-has the source's resolution (the modified image is resampled to it).
+seamlessly blended. Past the mask's hard limit the output is byte-exact source pixels; the output
+always has the source's resolution (the modified image is resampled to it).
 
 ## Development Commands
 
@@ -28,7 +28,7 @@ Next.js Pages Router, but it's really a vanilla-TS app: `pages/index.tsx` dynami
 `MainView` with `ssr: false`, and almost all logic lives in `src/`.
 
 - **`src/blend.ts`** — the CPU compositing pipeline (pure, no DOM), in three cacheable stages:
-  `shapeMask` (clusters → padded regions, signed distance + adaptive feather) → `fitColorAffine`
+  `shapeMask` (clusters → padded regions, optional seam snap, signed distance + adaptive feather) → `fitColorAffine`
   (robust global 3×4 color transform outside the mask) → `composite` (local tone membrane, detail
   match, change gate, multi-band blend per region). `blend()` runs all three. The change gate is a
   drift-tolerant Oklab difference matte that multiplies the blend weights, so it can only narrow
@@ -62,8 +62,18 @@ editor → worker (`blend`) → result + coverage canvases.
   matching registry array in `main-init.ts`. That auto-wires the event handler, value label, and
   config save/load — don't hand-wire listeners. Blend options also live in `BlendOptions`; a new one
   that affects `shapeMask` or the color fit must be added to the worker's cache keys.
-- **Strictness is the contract**: nothing outside the grown mask may change. Every blend weight is
-  0 at `e ≤ 0` (signed distance to the grown edge) and only `e > 0` pixels are written.
+- **Strictness is the contract**: nothing past the hard limit may change. The limit is the painted
+  shape (moved by at most `snap` px when the seam snap is on) grown by `grow + feather`; inside
+  the shape grown by `grow` alone the result is fully modified, and the feather is the ring between
+  the two. Every blend weight is 0 at `e ≤ 0` (signed distance to the limit) and only `e > 0`
+  pixels are written.
+- **Seam snap** (`snapSeam` in `blend.ts`): a min-cut (Dinic, 8-connected, integer capacities) over
+  the band within `snap` px of the painted edge, between the shape's core and its surroundings.
+  A cut arc costs a length term plus the source/modified mismatch at its two pixels, so the seam
+  settles where the images agree. It reads both images, so the worker's shape cache key includes
+  the image version whenever `snap ≥ 1`.
+- **Config versions**: `.mask.json` version 1 had the feather inside the grown mask; `config.ts`
+  converts it on load (`grow -= feather`).
 - **Thin strokes**: keep blend weights evaluated per pixel at full resolution. A downsampled
   Laplacian pyramid would average a thin stroke's low frequencies away (washed-out patch).
 - **Hot loops** belong in small functions: JS engines optimize those far better than loops inline

@@ -167,12 +167,12 @@ export const MainView = () => {
               <Slider
                 id="grow"
                 label="Grow"
-                min={-32}
+                min={-64}
                 max={64}
                 step={1}
-                defaultValue={4}
-                display="4 px"
-                title="Dilate (+) or erode (−) the painted mask. The grown mask is the hard limit: nothing outside it ever changes."
+                defaultValue={0}
+                display="0 px"
+                title="Dilate (+) or erode (−) the painted mask. Inside the grown mask the result is fully the modified image, so paint exactly what should be replaced."
               />
               <Slider
                 id="feather"
@@ -180,9 +180,19 @@ export const MainView = () => {
                 min={1}
                 max={128}
                 step={1}
-                defaultValue={24}
-                display="24 px"
-                title="Width of the soft transition, placed inside the grown edge. It narrows automatically on thin strokes so they still reach full strength."
+                defaultValue={12}
+                display="12 px"
+                title="Width of the soft transition, placed outside the grown mask — no need to paint a margin around what you replace. Paint + Grow + Feather is the hard limit: nothing past it ever changes. Keep it small when cutting along an outline."
+              />
+              <Slider
+                id="snap"
+                label="Seam snap"
+                min={0}
+                max={64}
+                step={1}
+                defaultValue={0}
+                display="0 px"
+                title="Let the painted edge move by up to this much, either way, to where the two images agree — so the seam hugs the outline of what changed and breaks as few lines as possible where the surroundings were redrawn too. Paint to within this distance of the outline. 0 keeps the edge exactly as painted. The Blend overlay shows where it ended up."
               />
               <Slider
                 id="detail-seam"

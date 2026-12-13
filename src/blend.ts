@@ -1,9 +1,12 @@
 // Masked compositing pipeline: bring ONLY the painted areas of the modified image
 // into the source, as invisibly as possible.
 //
-// 1. Mask shaping — exact Euclidean distance to the painted edge, shifted by `grow`.
-//    Every transition lives *inside* the grown mask, so nothing outside it is touched.
-//    The feather adapts to stroke thickness so thin strokes still reach full strength.
+// 1. Mask shaping — optionally the painted edge is first moved, by at most `snap` px, onto the
+//    least visible seam: a minimum cut through the band around the edge, where a pixel of seam
+//    costs what the two images differ by there. Then the exact Euclidean distance to the edge,
+//    shifted by `grow`. Inside the grown mask the result is fully modified; the feather sits
+//    *outside* it, and grow + feather past the paint is the hard limit — nothing beyond it is
+//    touched. The feather adapts to stroke thickness so thin strokes still reach full strength.
 // 2. Global color match — a robust (IRLS, Cauchy-weighted) 3×4 affine color transform
 //    fitted from modified → source on everything outside the mask. Fixes the overall
 //    color profile (white balance, saturation, levels) of the modified image.
@@ -17,17 +20,24 @@
 //    differs from it by less than a perceptual threshold (Oklab ΔE), so only real changes
 //    (new lips, a reshaped cloud) come through and subtle drifts never do.
 // 6. Multi-band blend (Burt–Adelson) — the difference is split into frequency bands;
-//    low frequencies cross-fade over the full feather while fine detail switches over
-//    a narrow seam, so slightly misaligned edges never show up as ghosted doubles.
+//    low frequencies cross-fade over the full feather while fine detail stops within a
+//    narrow seam of the grown edge, so slightly misaligned edges never show up as ghosted
+//    doubles. The bands are low-passed over the transition only, so what was painted
+//    doesn't glow into its surroundings.
 //
 // All float work happens on a padded bounding box around the mask; the rest of the
 // output is a byte-exact copy of the source.
 
 export interface BlendOptions {
-  /** Pixels to dilate (+) or erode (−) the painted mask. The hard limit of what can change. */
+  /** Pixels to dilate (+) or erode (−) the painted shapes. Inside the grown shapes the result is fully modified. */
   grow: number
-  /** Width of the soft transition, in px, placed inside the grown mask edge. */
+  /**
+   * Width of the soft transition, in px, placed OUTSIDE the grown shapes — so paint means "fully
+   * replaced" and nothing has to be padded. Paint + grow + feather is the hard limit of what can change.
+   */
   feather: number
+  /** Pixels the painted edge may move, either way, to where the two images agree and a seam shows least. 0 = off. */
+  snap: number
   /** 0..1 strength of the global affine color match. */
   globalMatch: number
   /** 0..1 strength of the local (membrane) tone match. */
@@ -49,8 +59,9 @@ export interface BlendOptions {
 }
 
 export const DEFAULT_BLEND_OPTIONS: BlendOptions = {
-  grow: 4,
-  feather: 24,
+  grow: 0,
+  feather: 12,
+  snap: 0,
   globalMatch: 1,
   localMatch: 1,
   localRadius: 12,
@@ -72,7 +83,7 @@ export interface Images {
 }
 
 export interface BlendInput extends Images {
-  /** Painted coverage per pixel (0..255); ≥ 128 counts as painted. */
+  /** Painted coverage 0..255; ≥ 128 counts as painted. */
   mask: Uint8Array
 }
 
@@ -631,34 +642,230 @@ function clusterRegions(mask: Uint8Array, W: number, H: number, pad: number): Re
   return merged.map(([x0, y0, x1, y1]) => ({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }))
 }
 
+// --- Seam snap ---
+
+/**
+ * How visible a seam would be at each pixel of a region: the RGB difference between the two images
+ * (0..1), above a noise floor taken from the unpainted surroundings (so a global tint or the
+ * modified image's re-rendering noise doesn't count).
+ */
+function seamMismatch(images: Images, region: Rect, inside: Uint8Array): Float32Array {
+  const { width: W, source, modified } = images
+  const { x: rx, y: ry, w: rw, h: rh } = region
+  const m = new Float32Array(rw * rh)
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) {
+      const p = ((ry + y) * W + rx + x) * 4
+      const dr = source[p] - modified[p]
+      const dg = source[p + 1] - modified[p + 1]
+      const db = source[p + 2] - modified[p + 2]
+      m[y * rw + x] = (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / 765
+    }
+  }
+  // Noise floor: twice the median difference over a sample of the pixels outside the paint.
+  const sample: number[] = []
+  const stride = Math.max(1, Math.floor((rw * rh) / 20000))
+  for (let k = 0; k < rw * rh; k += stride) if (!inside[k]) sample.push(m[k])
+  sample.sort((a, b) => a - b)
+  const floor = sample.length > 0 ? 2 * sample[sample.length >> 1] + 0.01 : 0.01
+  for (let k = 0; k < rw * rh; k++) m[k] = Math.max(0, m[k] - floor)
+  return m
+}
+
+/**
+ * Max-flow (Dinic) on an 8-connected pixel graph with terminal capacities per node. `nbr` holds each
+ * node's neighbors in SEAM_STEP order (−1 = none; arc d and arc d ^ 1 are opposite) and `cap` the
+ * residual capacity of those arcs; the capacities are consumed. Returns 1 for the nodes left on the
+ * source side of the minimum cut.
+ */
+function minCut(count: number, nbr: Int32Array, cap: Int32Array, src: Int32Array, snk: Int32Array): Uint8Array {
+  const level = new Int32Array(count)
+  const arc = new Uint8Array(count)
+  const queue = new Int32Array(count)
+  const pathNode = new Int32Array(count + 1)
+  const bfs = (): boolean => {
+    level.fill(-1)
+    let tail = 0
+    for (let u = 0; u < count; u++) {
+      if (src[u] > 0) {
+        level[u] = 0
+        queue[tail++] = u
+      }
+    }
+    let reached = false
+    for (let head = 0; head < tail; head++) {
+      const u = queue[head]
+      if (snk[u] > 0) reached = true
+      for (let d = 0; d < 8; d++) {
+        const v = nbr[u * 8 + d]
+        if (v >= 0 && cap[u * 8 + d] > 0 && level[v] < 0) {
+          level[v] = level[u] + 1
+          queue[tail++] = v
+        }
+      }
+    }
+    return reached
+  }
+  /** Pushes one augmenting path from `s` along the level graph; false when `s` has none left. */
+  const augment = (s: number): boolean => {
+    let depth = 0
+    pathNode[0] = s
+    for (;;) {
+      const u = pathNode[depth]
+      if (snk[u] > 0) break
+      let advanced = false
+      while (arc[u] < 8) {
+        const d = arc[u]
+        const v = nbr[u * 8 + d]
+        if (v >= 0 && cap[u * 8 + d] > 0 && level[v] === level[u] + 1) {
+          pathNode[++depth] = v
+          advanced = true
+          break
+        }
+        arc[u]++
+      }
+      if (advanced) continue
+      level[u] = -2
+      if (depth === 0) return false
+      depth--
+      arc[pathNode[depth]]++
+    }
+    let flow = Math.min(src[s], snk[pathNode[depth]])
+    for (let k = 0; k < depth; k++) flow = Math.min(flow, cap[pathNode[k] * 8 + arc[pathNode[k]]])
+    for (let k = 0; k < depth; k++) {
+      const u = pathNode[k]
+      const d = arc[u]
+      cap[u * 8 + d] -= flow
+      cap[pathNode[k + 1] * 8 + (d ^ 1)] += flow
+    }
+    src[s] -= flow
+    snk[pathNode[depth]] -= flow
+    return true
+  }
+  while (bfs()) {
+    arc.fill(0)
+    for (let s = 0; s < count; s++) {
+      if (level[s] !== 0) continue
+      while (src[s] > 0 && augment(s)) {
+        // keep pushing from this source
+      }
+    }
+  }
+  bfs()
+  const side = new Uint8Array(count)
+  for (let u = 0; u < count; u++) if (level[u] >= 0) side[u] = 1
+  return side
+}
+
+// Neighbors in opposite pairs (left/right, up/down, the two diagonals). Diagonal arcs weigh 1/√2 of
+// the straight ones, which makes a cut's cost follow its Euclidean length instead of stair-stepping.
+const SEAM_STEP_X = [-1, 1, 0, 0, -1, 1, 1, -1]
+const SEAM_STEP_Y = [0, 0, -1, 1, -1, 1, -1, 1]
+// Arc capacity where the images agree (the seam's length cost), and for a full-scale mismatch.
+const SEAM_LENGTH_COST = 6
+const SEAM_MISMATCH_COST = 1200
+
+/**
+ * Move a painted shape's boundary, by at most `radius` px either way, to where it shows least: the
+ * band within `radius` of the painted edge is cut along the cheapest closed line between the
+ * shape's core and its surroundings, where a pixel of seam costs what the two images differ by
+ * there. A shape painted roughly over an object ends up hugging the object's outline from the
+ * outside (inside it the images differ, past it they agree again); where the surroundings were
+ * redrawn too, the seam takes the path through them that breaks the fewest lines.
+ */
+function snapSeam(
+  inside: Uint8Array,
+  dIn: Float64Array,
+  dOut: Float64Array,
+  mismatch: Float32Array,
+  w: number,
+  h: number,
+  radius: number,
+): Uint8Array {
+  const n = w * h
+  const r2 = radius * radius
+  // Thin strokes keep a core along their spine instead of dissolving into the band.
+  const depth = new Float32Array(n)
+  for (let k = 0; k < n; k++) depth[k] = inside[k] ? Math.sqrt(dIn[k]) : 0
+  const thickness = maxFilter(depth, w, h, Math.ceil(radius))
+  // Node id of each band pixel; −1 = shape core, −2 = outside.
+  const node = new Int32Array(n)
+  let count = 0
+  for (let k = 0; k < n; k++) {
+    if (inside[k]) node[k] = depth[k] > Math.min(radius, 0.75 * thickness[k]) ? -1 : count++
+    else node[k] = dOut[k] > r2 ? -2 : count++
+  }
+  const out = new Uint8Array(n)
+  for (let k = 0; k < n; k++) if (node[k] === -1) out[k] = 1
+  if (count === 0) return out
+  const nbr = new Int32Array(count * 8).fill(-1)
+  const cap = new Int32Array(count * 8)
+  const src = new Int32Array(count)
+  const snk = new Int32Array(count)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x
+      const u = node[i]
+      if (u < 0) continue
+      for (let d = 0; d < 8; d++) {
+        const nx = x + SEAM_STEP_X[d]
+        const ny = y + SEAM_STEP_Y[d]
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
+        const j = ny * w + nx
+        const cost = SEAM_LENGTH_COST + SEAM_MISMATCH_COST * 0.5 * (mismatch[i] + mismatch[j])
+        const c = Math.max(1, Math.round(d < 4 ? cost : cost * Math.SQRT1_2))
+        const v = node[j]
+        if (v >= 0) {
+          nbr[u * 8 + d] = v
+          cap[u * 8 + d] = c
+        } else if (v === -1) src[u] += c
+        else snk[u] += c
+      }
+    }
+  }
+  const side = minCut(count, nbr, cap, src, snk)
+  for (let k = 0; k < n; k++) if (node[k] >= 0 && side[node[k]]) out[k] = 1
+  return out
+}
+
 export interface Shape {
   region: Rect
-  /** Signed distance to the grown mask edge (px, + inside). */
+  /** Signed distance to the hard limit (px, + inside): the shape grown by grow + feather. */
   e: Float32Array
-  /** Per-pixel feather width, capped by the local half-thickness of the grown mask. */
+  /** Per-pixel feather width; the result is fully modified where e ≥ fe. */
   fe: Float32Array
 }
 
-function shapeRegion(mask: Uint8Array, W: number, region: Rect, grow: number, feather: number): Shape {
+function shapeRegion(mask: Uint8Array, images: Images, region: Rect, opts: ShapeOptions): Shape {
+  const { width: W } = images
   const { x: rx, y: ry, w: rw, h: rh } = region
   const rn = rw * rh
-  const inside = new Uint8Array(rn)
+  const feather = Math.max(1, opts.feather)
+  let inside: Uint8Array = new Uint8Array(rn)
   const outside = new Uint8Array(rn)
+  const split = () => {
+    for (let k = 0; k < rn; k++) outside[k] = inside[k] ? 0 : 1
+  }
   for (let y = 0; y < rh; y++) {
-    for (let x = 0; x < rw; x++) {
-      const on = mask[(ry + y) * W + rx + x] >= 128
-      inside[y * rw + x] = on ? 1 : 0
-      outside[y * rw + x] = on ? 0 : 1
-    }
+    for (let x = 0; x < rw; x++) if (mask[(ry + y) * W + rx + x] >= 128) inside[y * rw + x] = 1
   }
-  const dIn = squaredDistance(outside, rw, rh)
-  const dOut = squaredDistance(inside, rw, rh)
+  split()
+  let dIn = squaredDistance(outside, rw, rh)
+  let dOut = squaredDistance(inside, rw, rh)
+  if (opts.snap >= 1) {
+    inside = snapSeam(inside, dIn, dOut, seamMismatch(images, region, inside), rw, rh, opts.snap)
+    split()
+    dIn = squaredDistance(outside, rw, rh)
+    dOut = squaredDistance(inside, rw, rh)
+  }
   const e = new Float32Array(rn)
+  // The feather sits outside the grown shape, so the limit is grow + feather past the paint.
+  const reach = opts.grow + feather
   for (let k = 0; k < rn; k++) {
-    e[k] = (inside[k] ? Math.sqrt(dIn[k]) - 0.5 : -(Math.sqrt(dOut[k]) - 0.5)) + grow
+    e[k] = (inside[k] ? Math.sqrt(dIn[k]) - 0.5 : -(Math.sqrt(dOut[k]) - 0.5)) + reach
   }
-  // Adaptive feather: never wider than the local half-thickness of the grown mask, so a thin
-  // stroke still reaches full strength along its spine.
+  // Adaptive feather: never wider than the local half-thickness of the limit, so a thin stroke
+  // that was eroded (negative grow) still reaches full strength along its spine.
   const fe = maxFilter(e, rw, rh, Math.ceil(feather))
   boxMean(fe, rw, rh, Math.ceil(feather / 4), fe, new Float32Array(rn))
   for (let k = 0; k < rn; k++) fe[k] = Math.max(1, Math.min(feather, fe[k]))
@@ -667,7 +874,8 @@ function shapeRegion(mask: Uint8Array, W: number, region: Rect, grow: number, fe
 
 // --- Main entry ---
 //
-// Three cacheable stages: shapeMask (mask + grow/feather/localRadius) → fitColorAffine
+// Three cacheable stages: shapeMask (mask + grow/feather/localRadius, + the images when
+// snapping) → fitColorAffine
 // (+ modified image, tolerance) → composite (everything else). `blend` runs all three.
 
 const smoothstep = (lo: number, hi: number, v: number) => {
@@ -693,20 +901,22 @@ function timer(): { timings: Record<string, number>; lap: Lap } {
 export interface MaskShape {
   regions: Rect[]
   shapes: Shape[]
-  /** 1 inside the grown mask — the pixels the color fit must ignore. */
+  /** 1 inside the hard limit — the pixels the color fit must ignore. */
   excluded: Uint8Array
   timings: Record<string, number>
 }
 
-export type ShapeOptions = Pick<BlendOptions, 'grow' | 'feather' | 'localRadius'>
+export type ShapeOptions = Pick<BlendOptions, 'grow' | 'feather' | 'localRadius' | 'snap'>
 
-export function shapeMask(mask: Uint8Array, W: number, H: number, opts: ShapeOptions): MaskShape {
+export function shapeMask(mask: Uint8Array, images: Images, opts: ShapeOptions): MaskShape {
   const { timings, lap } = timer()
+  const { width: W, height: H } = images
   const feather = Math.max(1, opts.feather)
-  // Room around the grown mask for the blurs and the membrane's boundary.
-  const pad = Math.ceil(Math.max(0, opts.grow) + Math.max(3 * opts.localRadius, 2 * feather, 16) + 4)
+  // Room around the limit for the snap band, the blurs and the membrane's boundary.
+  const reach = Math.max(0, opts.grow + feather) + Math.max(0, opts.snap)
+  const pad = Math.ceil(reach + Math.max(3 * opts.localRadius, 2 * feather, 16) + 4)
   const regions = clusterRegions(mask, W, H, pad)
-  const shapes = regions.map(r => shapeRegion(mask, W, r, opts.grow, feather))
+  const shapes = regions.map(r => shapeRegion(mask, images, r, opts))
   const excluded = new Uint8Array(W * H)
   for (const { region: r, e } of shapes) {
     for (let y = 0; y < r.h; y++) {
@@ -729,7 +939,7 @@ export function composite(images: Images, shape: MaskShape, fitted: Float64Array
 
 export function blend(input: BlendInput, opts: BlendOptions): BlendResult {
   const { width: W, height: H, source, modified, mask } = input
-  const shape = shapeMask(mask, W, H, opts)
+  const shape = shapeMask(mask, input, opts)
   const t = performance.now()
   const fitted = fitColorAffine(source, modified, W, H, shape.excluded, opts.tolerance)
   const global = Math.round((performance.now() - t) * 10) / 10
@@ -855,9 +1065,14 @@ function blendRegion(
       : null
   if (gate) lap('gate')
 
-  // Multi-band blend of the difference Δ = M − S. Band k (≈ 2^k..2^(k+1) px) switches over
-  // max(detailSeam, 2^(k+1)) px, centered in the adaptive feather. Bands whose widths are
-  // equal telescope into one, so a plain cross-fade needs no blur at all.
+  // Multi-band blend of the difference Δ = M − S. Band k (≈ 2^k..2^(k+1) px) fades out over
+  // max(detailSeam, 2^(k+1)) px, starting at the full-strength edge and going outward: fine detail
+  // stops right at the paint while broad tone eases out over the whole feather. Bands whose widths
+  // are equal telescope into one, so a plain cross-fade needs no blur at all.
+  //
+  // The low-passes only average the transition's own pixels (a normalized convolution over
+  // `soft`): what is inside the paint must not leak out, or a shape cut along its outline would
+  // glow into its surroundings.
   const delta = planes()
   for (let c = 0; c < 3; c++) for (let k = 0; k < rn; k++) delta[c][k] = M[c][k] - S[c][k]
   const levels = Math.max(0, Math.ceil(Math.log2(feather)) - 1)
@@ -865,6 +1080,19 @@ function blendRegion(
   for (let k = 0; k < levels; k++) widths.push(Math.min(feather, Math.max(opts.detailSeam, 2 ** (k + 1))))
   widths.push(feather)
   const acc = planes()
+  const soft = new Float32Array(rn)
+  const softDelta = planes()
+  for (let i = 0; i < rn; i++) {
+    if (e[i] >= fe[i]) {
+      // Full strength: every band at weight 1 sums back to Δ.
+      if (!gate) for (let c = 0; c < 3; c++) acc[c][i] = delta[c][i]
+      else for (let c = 0; c < 3; c++) acc[c][i] = gate[i] * delta[c][i]
+    } else {
+      soft[i] = 1
+      for (let c = 0; c < 3; c++) softDelta[c][i] = delta[c][i]
+    }
+  }
+  const softBlur = new Float32Array(rn)
   let low = delta
   let next = M // M is no longer needed; reuse it as the low-pass buffer.
   const spare = planes()
@@ -872,14 +1100,21 @@ function blendRegion(
     let j = k
     while (j + 1 < widths.length && widths[j + 1] === widths[k]) j++
     const last = j === widths.length - 1
-    if (!last) for (let c = 0; c < 3; c++) gaussBlur(delta[c], rw, rh, 2 ** (j + 1), next[c], tmp)
+    if (!last) {
+      const sigma = 2 ** (j + 1)
+      gaussBlur(soft, rw, rh, sigma, softBlur, tmp)
+      for (let c = 0; c < 3; c++) {
+        const lp = next[c]
+        gaussBlur(softDelta[c], rw, rh, sigma, lp, tmp)
+        for (let i = 0; i < rn; i++) lp[i] = softBlur[i] > 1e-4 ? lp[i] / softBlur[i] : 0
+      }
+    }
     const bandWidth = widths[k]
     for (let i = 0; i < rn; i++) {
       const ei = e[i]
-      if (ei <= 0) continue
       const f = fe[i]
-      const width = Math.min(f, bandWidth)
-      const wi = smoothstep((f - width) / 2, (f + width) / 2, ei) * (gate ? gate[i] : 1)
+      if (ei <= 0 || ei >= f) continue
+      const wi = smoothstep(f - Math.min(f, bandWidth), f, ei) * (gate ? gate[i] : 1)
       if (wi === 0) continue
       for (let c = 0; c < 3; c++) acc[c][i] += wi * (last ? low[c][i] : low[c][i] - next[c][i])
     }
