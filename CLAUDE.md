@@ -56,8 +56,9 @@ For edits too intricate to paint by hand (something moved in front of detailed s
 mask is traced as polygons and composited with the same pipeline from the command line. Needs
 `ffmpeg` on the PATH. A job is a folder under `jobs/` (gitignored — it holds the user's images)
 with a `job.json`: `source`, `modified`, optional `mask` (a saved mask PNG to start from), `shapes`
-and `holes` (named polygons in source pixels), `options` (`BlendOptions` overrides) and `views`
-(named `[x, y, w, h]` areas to render). See the `JobFile` type in `tools/job.ts`.
+and `holes` (named polygons in source pixels), `exact` and `protect` (pins, see step 5), `options`
+(`BlendOptions` overrides) and `views` (named `[x, y, w, h]` areas to render). See the `JobFile`
+type in `tools/job.ts`.
 
 ```bash
 bun tools/job.ts grid jobs/x --view 400,700,600,600 --zoom 1.5 --name arm   # source / modified / diff under a pixel grid
@@ -80,7 +81,14 @@ How to work a job:
 4. `blend` with a small feather (4), detail seam 2 and `snap` ≈ 20, then read the `views/*-seam.png`
    renders (painted edge yellow, seam after the snap magenta) and zoom (`--view … --zoom 4`) on
    every place the seam crosses a line. Adjust the polygons and repeat.
-5. `mask.png` and `settings.mask.json` load straight into the app to carry on by hand.
+5. Where an outline must stay crisp (a limb in front of a body of the same colour: the snap sees
+   both sides alike and wanders off the line), pin the seam: an `exact` polygon on the limb's side
+   of the outline and a `protect` polygon on the other, sharing the outline as their common edge.
+   They are applied after the snap. Put that edge 2–3 px inside the black line, so the feather ends
+   with the line and the outline lands whole in the result.
+6. `mask.png` and `settings.mask.json` load straight into the app to carry on by hand. With pins,
+   `mask.png` is the final snapped mask and the settings have the snap off, so the app reproduces
+   the result.
 
 `tools/lib.ts` has the pieces (ffmpeg image I/O, polygon fill, outlines, grid views, GIF).
 

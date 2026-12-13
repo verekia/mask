@@ -85,7 +85,8 @@ bun tools/job.ts compare jobs/x --view 400,700,600,600
 bun tools/job.ts gif jobs/x
 ```
 
-`mask.png` and `settings.mask.json` load back into the app. See `tools/job.ts` for the job format.
+`mask.png` and `settings.mask.json` load back into the app. An outline that must stay crisp can be
+pinned with `exact` / `protect` polygons either side of it. See `tools/job.ts` for the job format.
 
 ## License
 

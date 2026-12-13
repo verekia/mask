@@ -44,6 +44,14 @@ interface JobFile {
   shapes?: Record<string, Polygon>
   /** Polygons to erase afterwards. */
   holes?: Record<string, Polygon>
+  /**
+   * Pins, applied after the seam snap so it cannot move them: `exact` polygons are always replaced,
+   * `protect` polygons always stay source. Two strips either side of an outline hold the seam
+   * exactly on it — for an edge that must stay crisp where the snap would find both sides alike.
+   * With pins, mask.png is the final snapped mask and settings.mask.json has the snap off.
+   */
+  exact?: Record<string, Polygon>
+  protect?: Record<string, Polygon>
   /** Overrides of the blend defaults (BlendOptions keys: grow, feather, snap, detailSeam, …). */
   options?: Partial<BlendOptions>
   /** Named areas (x, y, w, h) that `blend` renders for inspection. */
@@ -52,6 +60,8 @@ interface JobFile {
 
 const PAINTED = [255, 230, 0]
 const SEAM = [255, 0, 255]
+const EXACT = [0, 230, 90]
+const PROTECT = [255, 60, 40]
 
 function parseArgs(argv: string[]): { positional: string[]; flags: Record<string, string> } {
   const positional: string[] = []
@@ -75,7 +85,9 @@ function loadJob(dir: string) {
   fillPolygons(Object.values(job.shapes ?? {}), width, height, mask, 255)
   fillPolygons(Object.values(job.holes ?? {}), width, height, mask, 0)
   const opts: BlendOptions = { ...DEFAULT_BLEND_OPTIONS, ...job.options }
-  return { job, width, height, source, modified, mask, opts }
+  const exact = Object.values(job.exact ?? {})
+  const protect = Object.values(job.protect ?? {})
+  return { job, width, height, source, modified, mask, opts, exact, protect }
 }
 
 function viewFlag(flags: Record<string, string>, width: number, height: number): View | null {
@@ -137,7 +149,8 @@ function main() {
     console.log(`saved ${files.join(', ')} → ${folder}`)
     return
   }
-  const { job, width, height, source, modified, mask, opts } = loadJob(dir)
+  const { job, width, height, source, modified, mask, opts, exact, protect } = loadJob(dir)
+  const pinned = exact.length + protect.length > 0
   const images = { width, height, source, modified }
   const whole: View = [0, 0, width, height]
   const view = viewFlag(flags, width, height)
@@ -155,6 +168,8 @@ function main() {
     const withShapes = (img: Rgba) => {
       const copy = img.slice()
       drawOutline(copy, mask, width, height, PAINTED, 2)
+      drawOutline(copy, fillPolygons(exact, width, height), width, height, EXACT)
+      drawOutline(copy, fillPolygons(protect, width, height), width, height, PROTECT)
       return copy
     }
     saveGridView(withShapes(source), width, v, zoomFor(v), join(folder, `${name}-source.png`), 'source')
@@ -173,18 +188,29 @@ function main() {
 
   if (command === 'blend') {
     const t = performance.now()
-    const result = blend({ ...images, mask }, opts)
+    // With pins the snap runs first, the pins overrule it, and the blend takes that mask as is.
+    let final = mask
+    let finalOpts = opts
+    if (pinned) {
+      final = opts.snap >= 1 ? snappedShape(mask, images, opts.snap) : mask.slice()
+      fillPolygons(exact, width, height, final, 255)
+      fillPolygons(protect, width, height, final, 0)
+      finalOpts = { ...opts, snap: 0 }
+    }
+    const result = blend({ ...images, mask: final }, finalOpts)
     const ms = Math.round(performance.now() - t)
-    saveMask(mask, width, height, join(dir, 'mask.png'))
+    saveMask(final, width, height, join(dir, 'mask.png'))
     saveImage(result.output, width, height, join(dir, 'result.png'))
-    writeFileSync(join(dir, 'settings.mask.json'), buildConfigJson(appSettings(opts)))
+    writeFileSync(join(dir, 'settings.mask.json'), buildConfigJson(appSettings(finalOpts)))
     console.log(
       `blend ${ms} ms · painted ${countPainted(mask)} px · changed ${countChanged(source, result.output)} px · ` +
-        `grow ${opts.grow} feather ${opts.feather} snap ${opts.snap} detailSeam ${opts.detailSeam}`,
+        `grow ${opts.grow} feather ${opts.feather} snap ${opts.snap} detailSeam ${opts.detailSeam}` +
+        (pinned ? ` · ${exact.length} exact, ${protect.length} protect` : ''),
     )
     const seamed = result.output.slice()
     drawOutline(seamed, mask, width, height, PAINTED)
-    if (opts.snap >= 1) drawOutline(seamed, snappedShape(mask, images, opts.snap), width, height, SEAM)
+    if (pinned) drawOutline(seamed, final, width, height, SEAM)
+    else if (opts.snap >= 1) drawOutline(seamed, snappedShape(mask, images, opts.snap), width, height, SEAM)
     const views: Record<string, View> = view ? { [flags.name ?? view.join('-')]: view } : (job.views ?? {})
     const folder = out('views')
     for (const [name, raw] of Object.entries(views)) {
