@@ -15,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { isAbsolute, join, resolve } from 'node:path'
 import { blend, DEFAULT_BLEND_OPTIONS, shapeMask, type BlendOptions } from '../src/blend'
 import { buildConfigJson, type MaskSettings } from '../src/config'
+import { warpImage, type Warp } from './warp'
 import { findPlacement, refinePlacement, warpPatch, type Placement } from './place'
 import {
   clampView,
@@ -47,6 +48,12 @@ interface JobFile {
    * image is empty, and paint is kept clear of that.
    */
   placement?: Placement
+  /**
+   * Touch-ups of the modified image itself, applied before anything else sees it: puppet warps, each
+   * a set of handles (`[fromX, fromY, toX, toY]`: what is at `from` ends up at `to`) and pins
+   * (points that stay), all in source pixels. A patch is warped at its own resolution.
+   */
+  warps?: Warp[]
   /** Optional painted mask to start from (the app's "Save mask" PNG). */
   mask?: string
   /** Polygons to paint, in source pixels, keyed by any name. */
@@ -96,9 +103,29 @@ function loadJob(dir: string) {
     job.placement ?? (existsSync(placementFile) ? JSON.parse(readFileSync(placementFile, 'utf8')).placement : null)
   const patchSize = imageSize(at(job.modified))
   const patch = loadImage(at(job.modified), patchSize.width, patchSize.height)
+  const warps = job.warps ?? []
+  const reshape = (image: Rgba, w: number, h: number, p: Placement | null) => {
+    if (warps.length === 0) return image
+    const warped = warpImage(image, w, h, warps, p)
+    for (const [i, r] of warped.reports.entries()) {
+      const fold = r.minStretch <= 0 ? ' · FOLDS OVER ITSELF, move the pins away or the handles less' : ''
+      const stretch = `area ×${r.minStretch.toFixed(2)}–${r.maxStretch.toFixed(2)}`
+      console.log(
+        `warp ${i + 1}: ${r.moved} px moved, up to ${(r.maxShift * (p ? Math.sqrt(p.scaleX * p.scaleY) : 1)).toFixed(1)} source px · ${stretch}${fold}`,
+      )
+    }
+    return warped.image
+  }
   const modified = placement
-    ? warpPatch(patch, patchSize.width, patchSize.height, placement, width, height)
-    : loadImage(at(job.modified), width, height)
+    ? warpPatch(
+        reshape(patch, patchSize.width, patchSize.height, placement),
+        patchSize.width,
+        patchSize.height,
+        placement,
+        width,
+        height,
+      )
+    : reshape(loadImage(at(job.modified), width, height), width, height, null)
   const mask = job.mask ? loadMask(at(job.mask), width, height) : new Uint8Array(width * height)
   fillPolygons(Object.values(job.shapes ?? {}), width, height, mask, 255)
   fillPolygons(Object.values(job.holes ?? {}), width, height, mask, 0)

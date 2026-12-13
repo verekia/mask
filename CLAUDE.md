@@ -115,6 +115,32 @@ modified image is transparent, shown as the dimmed source in the views.
 - A patch is usually sharper than the source can show (it is shrunk to the source's size), so use
   a small feather (3) and snap (8) at this scale.
 
+### Warps
+
+`warps` in `job.json` reshapes the modified image before anything else sees it (`tools/warp.ts`): a
+puppet warp, for a part that came out crooked. Each warp has `handles` (`[fromX, fromY, toX, toY]`
+in source pixels: what is at `from` ends up at `to`), `pins` (points that stay) and `reach` (past
+that distance from the nearest moved handle nothing moves, default 30). In between, the picture
+follows as rigidly as it can (moving least squares). A patch is warped at its own resolution.
+
+- Deform, never rebuild: no cutting the part out, filling in behind it or redrawing an outline.
+  If a move would uncover something (a tip leaving the outline it pokes past), pick another move.
+- Measure before moving anything, in the part's own frame (along it and across it): the direction
+  of each drawn line (PCA of each coloured mark) and how far the marks and the tip sit from the
+  axis of the end that is held. A part can have every line parallel and still read as bent,
+  because its marks drift to one side along it. Straight means the marks and the tip sit on that
+  axis: draw it on the before and the after to check.
+- Unbend at a hinge that hides it — a ring, since a turned ring is the same ring: turn everything
+  past it about its centre, with the angle ramped linearly across it. Then turn the whole part
+  back about the grip by what brings the far tip home (angle × hinge-to-tip ÷ grip-to-tip), so
+  neither end moves and the largest move is in the middle (a 9° bend came to 5 px).
+- Generate the handles from that field with a script, on a grid (9 px in the patch) over the part
+  and 14 px past its edge, so the edge moves as one; ring it with pins about 50 px out. Sparse
+  handles that stop at the edge make it wobble.
+- A blend ramp that is linear keeps straight lines straight; a smoothstep bends them into an S.
+- `blend` prints the largest shift and the area ratio of the map, and says so if it folds over.
+- The paint must already cover everything that moves, with room to spare.
+
 ## Conventions & gotchas
 
 - **Warden** (`@verekia/warden`, run by `bun run all`) enforces shared config/versions across the

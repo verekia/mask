@@ -95,6 +95,10 @@ it. `modified-placed.png`, written next to the result, is the patch at the sourc
 transparency around it, which the app accepts as the modified image: transparent pixels are never
 brought over.
 
+A job can also reshape the modified image before it is blended, with `warps`: handles that say
+"what is here goes there" and pins that say "this stays" — a puppet warp, for a part the edit drew
+crooked.
+
 ## License
 
 [MIT](LICENSE)
